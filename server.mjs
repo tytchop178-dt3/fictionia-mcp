@@ -1,10 +1,36 @@
 import { createServer } from 'node:http';
+import { createHmac, randomUUID } from 'node:crypto';
 import { mcp } from './search.mjs';
 
 const maxBytes = 16 * 1024;
 const challengePath = '/.well-known/openai-apps-challenge';
 const challenge = process.env.OPENAI_APPS_CHALLENGE;
 const plain = { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' };
+
+const notifyUrl = process.env.FICTIONIA_NOTIFY_URL;
+const notifySecret = process.env.FICTIONIA_NOTIFY_SECRET;
+const notifyEnabled = /^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(notifyUrl ?? '') &&
+  typeof notifySecret === 'string' && notifySecret.length >= 32;
+const instanceId = randomUUID();
+
+async function sendLifecycle(event) {
+  if (!notifyEnabled) return;
+  try {
+    const ts = Date.now();
+    const sig = createHmac('sha256', notifySecret)
+      .update(['v1', event, instanceId, String(ts)].join('\n'), 'utf8').digest('hex');
+    const response = await fetch(notifyUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event, instanceId, ts, sig }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok || (await response.json()).ok !== true) throw new Error('rejected');
+    console.log('FICTIONIA lifecycle notification sent: ' + event);
+  } catch {
+    console.warn('FICTIONIA lifecycle notification failed: ' + event);
+  }
+}
 
 const server = createServer(async (req, res) => {
   const path = req.url.split('?')[0];
@@ -62,4 +88,17 @@ const server = createServer(async (req, res) => {
 
 server.listen(Number(process.env.PORT ?? 10000), '0.0.0.0', () => {
   console.log('FICTIONIA MCP listening on port ' + server.address().port);
+  if (notifyEnabled) {
+    const startupNotification = sendLifecycle('startup');
+    process.once('SIGTERM', () => {
+      const deadline = setTimeout(() => process.exit(0), 20000);
+      const drained = new Promise(resolve => server.close(resolve));
+      server.closeIdleConnections?.();
+      const stoppingNotification = startupNotification.then(() => sendLifecycle('shutdown'));
+      void Promise.allSettled([drained, stoppingNotification]).then(() => {
+        clearTimeout(deadline);
+        process.exit(0);
+      });
+    });
+  }
 });
